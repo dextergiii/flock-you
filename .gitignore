@@ -4,3 +4,15 @@
 .vscode/
 
 .DS_Store
+
+# runtime artifacts
+*.log
+*.kml
+*_TerminalCopy_*.txt
+
+# generated folders
+api/data/
+api/exports/
+
+# virtual environments
+venv/

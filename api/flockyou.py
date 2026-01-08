@@ -4,6 +4,8 @@ import csv
 import os
 from datetime import datetime
 import time
+import logging
+from logging.handlers import RotatingFileHandler
 from flask_socketio import SocketIO, emit, join_room, leave_room
 import threading
 import serial
@@ -38,15 +40,85 @@ reconnect_delay = 3  # seconds
 connection_lock = threading.Lock()
 serial_queue = queue.Queue()
 next_detection_id = 1  # Unique ID counter
-settings = {'gps_port': '', 'flock_port': '', 'filter': 'all'}
+
+# Snapshot / export labels
+SNAPSHOT_LABEL_FIRST = 'FIRST'
+SNAPSHOT_LABEL_LAST = 'LAST'
+SNAPSHOT_LABEL_STRONGEST = 'STRONGEST'
+SNAPSHOT_LABEL_WEAKEST = 'WEAKEST'
+
+# NOTE: settings are persisted to data/settings.json. Keep defaults here.
+settings = {
+    'gps_port': '',
+    'flock_port': '',
+    'filter': 'all',
+    # Debug controls
+    'debug_mode': True,          # True = current verbose behavior
+    'gps_heartbeat_sec': 5,      # Used when debug_mode=False
+    'flock_heartbeat_sec': 10    # Used when debug_mode=False
+}
+
+# -----------------------------
+# Debug / verbosity controls
+# -----------------------------
+#
+# debug_mode=True  -> preserve current behavior (verbose terminal + console)
+# debug_mode=False -> suppress noisy non-JSON chatter (GPS NMEA, WiFi hops, BLE scan spam)
+#                    and replace it with rate-limited heartbeat messages.
+#
+# You can override at runtime via environment variable:
+#   FLOCKYOU_DEBUG=true|false
+
 
 # Data storage paths
 DATA_DIR = Path('data')
 CUMULATIVE_DATA_FILE = DATA_DIR / 'cumulative_detections.pkl'
 SETTINGS_FILE = DATA_DIR / 'settings.json'
 
+# Log paths
+LOG_DIR = DATA_DIR / 'logs'
+MALFORMED_JSON_LOG = LOG_DIR / 'malformed_serial_jsonl.log'
+
 # Ensure data directory exists
 DATA_DIR.mkdir(exist_ok=True)
+
+# Ensure log directory exists
+LOG_DIR.mkdir(exist_ok=True)
+
+# Malformed JSON logger (JSONL)
+_malformed_logger = logging.getLogger('malformed_serial')
+_malformed_logger.setLevel(logging.INFO)
+if not _malformed_logger.handlers:
+    _handler = RotatingFileHandler(
+        MALFORMED_JSON_LOG,
+        maxBytes=5 * 1024 * 1024,  # 5 MB
+        backupCount=5,
+        encoding='utf-8'
+    )
+    _handler.setFormatter(logging.Formatter('%(message)s'))
+    _malformed_logger.addHandler(_handler)
+
+
+def log_malformed_serial_json(raw_line: str, source: str = 'sniffer', port: str | None = None, exc: Exception | None = None):
+    """Log malformed JSON lines to a JSONL file for later analysis.
+
+    We *only* log lines that appear intended to be JSON (typically starting with '{').
+    This keeps the file high-signal while preserving evidence of corruption/dropped boundaries.
+    """
+    try:
+        payload = {
+            'ts_local': datetime.now().isoformat(timespec='milliseconds'),
+            'source': source,
+            'port': port,
+            'len': len(raw_line) if raw_line is not None else 0,
+            'raw_line': raw_line,
+        }
+        if exc is not None:
+            payload['error'] = f"{type(exc).__name__}: {exc}"
+        _malformed_logger.info(json.dumps(payload, ensure_ascii=False))
+    except Exception:
+        # Never let logging break the reader loop
+        pass
 
 # Persistent storage functions
 def load_cumulative_detections():
@@ -205,19 +277,167 @@ def safe_socket_emit(event, data, room=None):
     except Exception as e:
         print(f"Socket emit error for {event}: {e}")
 
+def _parse_bool_env(val: str):
+    """Parse common truthy/falsey env var strings. Returns True/False/None."""
+    if val is None:
+        return None
+    v = str(val).strip().lower()
+    if v in ('1', 'true', 'yes', 'y', 'on'):
+        return True
+    if v in ('0', 'false', 'no', 'n', 'off'):
+        return False
+    return None
+
+def get_debug_env_override():
+    """Return True/False if FLOCKYOU_DEBUG is set, else None."""
+    return _parse_bool_env(os.environ.get('FLOCKYOU_DEBUG'))
+
+def is_debug_mode() -> bool:
+    """Effective debug mode with env-var override support."""
+    override = get_debug_env_override()
+    if override is not None:
+        return override
+    return bool(settings.get('debug_mode', True))
+
+def should_forward_nonjson_line(line: str) -> bool:
+    """Return True if a non-JSON line should be forwarded in quiet mode.
+
+    Quiet mode is intentionally allowlist-driven:
+      - Always forward errors/warnings
+      - Forward boot/reset/reconnect state transitions
+      - Forward config/mode changes
+      - Forward low-frequency operational summaries (heartbeats, fix acquired/lost, etc.)
+      - Suppress high-volume chatter (GPS NMEA streams, Wi-Fi channel hopping, BLE scan spam)
+    """
+    if not line:
+        return False
+
+    l = line.strip().lower()
+    if not l:
+        return False
+
+    # 1) Hardware / transport health: always show
+    error_keywords = (
+        'error', 'exception', 'traceback', 'failed', 'fail', 'timeout', 'timed out',
+        'disconnected', 'disconnect', 'i/o error', 'io error',
+        'warn', 'warning', '⚠', '✗'
+    )
+    if any(k in l for k in error_keywords):
+        return True
+
+    # 2) Boot / reset / reconnect events
+    boot_prefixes = (
+        'esp-rom',
+        'rst:',
+        'boot:',
+    )
+    if any(l.startswith(p) for p in boot_prefixes):
+        return True
+    reconnect_phrases = (
+        'connecting to',
+        'connected to',
+        'reconnected',
+        'reconnect',
+        'serial port',
+    )
+    if any(p in l for p in reconnect_phrases):
+        return True
+
+    # 3) Mode / configuration changes
+    config_keywords = (
+        '[mode]',
+        'settings',
+        'oui',
+        'database',
+        'filter',
+        'config',
+    )
+    if any(k in l for k in config_keywords):
+        return True
+
+    # 4) Operational summaries (low frequency, high signal)
+    summary_keywords = (
+        'heartbeat',
+        'gps fix',
+        'fix acquired',
+        'fix lost',
+        'no detections',
+        'uptime',
+    )
+    if any(k in l for k in summary_keywords):
+        return True
+
+    # Everything else is treated as noise in quiet mode.
+    return False
+
+def rate_limited(now_ts: float, state: dict, key: str, every_sec: float) -> bool:
+    """Return True if enough time has elapsed since last emission for this key."""
+    try:
+        every_sec = float(every_sec)
+    except Exception:
+        every_sec = 5.0
+    last = state.get(key, 0.0)
+    if (now_ts - last) >= every_sec:
+        state[key] = now_ts
+        return True
+    return False
+
+def announce_mode(context: str = ""):
+    """Emit a small mode banner to both console and serial terminal, and notify UI."""
+    debug = is_debug_mode()
+    override = get_debug_env_override()
+    suffix = ""
+    if override is not None:
+        suffix = " (env override)"
+
+    msg = f"[MODE] DEBUG={'ON' if debug else 'OFF'}{suffix}"
+    if context:
+        msg = f"{msg} - {context}"
+
+    # Console
+    print(msg)
+
+    # Web terminal (best-effort)
+    safe_socket_emit('serial_data', msg, room='serial_terminal')
+
+    # UI badge update
+    safe_socket_emit('mode_update', {
+        'debug_mode': debug,
+        'debug_env_override': override is not None
+    })
+
+def rate_limited(now_ts: float, last_ts_holder: dict, key: str, every_sec: float) -> bool:
+    """Return True if enough time has passed to emit again."""
+    try:
+        last = float(last_ts_holder.get(key, 0.0))
+        every = max(0.1, float(every_sec))
+    except Exception:
+        last = 0.0
+        every = 1.0
+    if (now_ts - last) >= every:
+        last_ts_holder[key] = now_ts
+        return True
+    return False
+
 def gps_reader():
     """Background thread for reading GPS data"""
     global gps_data, serial_connection, gps_enabled
-    
+    emit_state = {}
+
     while gps_enabled:
         if serial_connection and serial_connection.is_open:
             try:
-                line = serial_connection.readline().decode('utf-8', errors='ignore')
+                # Use errors='replace' so we never silently drop bytes (which can "randomly" break JSON/NMEA structure)
+                line = serial_connection.readline().decode('utf-8', errors='replace')
                 if line:
-                    # Send raw GPS data to serial terminal
-                    safe_socket_emit('serial_data', f"GPS: {line.strip()}", room='serial_terminal')
+                    line_str = line.strip()
+
+                    # DEBUG: forward everything exactly as-is (including raw NMEA)
+                    if is_debug_mode():
+                        safe_socket_emit('serial_data', f"GPS: {line_str}", room='serial_terminal')
+                        print(f"GPS: {line_str}")
                     
-                    parsed = parse_nmea_sentence(line)
+                    parsed = parse_nmea_sentence(line_str)
                     if parsed:
                         gps_data = parsed
                         
@@ -232,11 +452,18 @@ def gps_reader():
                                 gps_history.pop(0)
                         
                         safe_socket_emit('gps_update', parsed)
-                        
-                        # Also send parsed GPS data to terminal
-                        if parsed.get('fix_quality') > 0:
-                            gps_info = f"GPS Fix: {parsed.get('latitude', 'N/A')}, {parsed.get('longitude', 'N/A')} - {parsed.get('satellites', 0)} satellites"
-                            safe_socket_emit('serial_data', gps_info, room='serial_terminal')
+
+                        # QUIET MODE: periodic heartbeat only (parsed fix summary)
+                        if (not is_debug_mode()) and parsed.get('fix_quality') > 0:
+                            now_ts = time.time()
+                            hb_sec = settings.get('gps_heartbeat_sec', 5)
+                            if rate_limited(now_ts, emit_state, 'gps_hb', hb_sec):
+                                gps_info = (
+                                    f"GPS Fix: {parsed.get('latitude', 'N/A')}, {parsed.get('longitude', 'N/A')} "
+                                    f"- {parsed.get('satellites', 0)} satellites (HDOP {parsed.get('hdop', 'N/A')})"
+                                )
+                                safe_socket_emit('serial_data', gps_info, room='serial_terminal')
+                                print(gps_info)
             except Exception as e:
                 print(f"GPS read error: {e}")
                 with connection_lock:
@@ -248,12 +475,14 @@ def gps_reader():
 def flock_reader():
     """Background thread for reading Flock device data"""
     global flock_serial_connection, flock_device_connected, serial_data_buffer
+    emit_state = {}
     
     with app.app_context():
         while flock_device_connected:
             if flock_serial_connection and flock_serial_connection.is_open:
                 try:
-                    line = flock_serial_connection.readline().decode('utf-8', errors='ignore')
+                    # Use errors='replace' so we never silently drop bytes (which can "randomly" break JSON structure)
+                    line = flock_serial_connection.readline().decode('utf-8', errors='replace')
                     if line:
                         line = line.strip()
                         if line:
@@ -262,21 +491,46 @@ def flock_reader():
                             if len(serial_data_buffer) > 1000:  # Keep last 1000 lines
                                 serial_data_buffer.pop(0)
                             
-                            # Forward to all serial terminal clients
-                            safe_socket_emit('serial_data', line, room='serial_terminal')
-                            print(f"Serial data sent to terminal: {line}")
-                            
-                            # Try to parse as detection data
-                            try:
-                                data = json.loads(line)
-                                if 'detection_method' in data:
-                                    # This is a detection, add it
-                                    add_detection_from_serial(data)
+                            # Parse first (keep the hot path focused on ingestion).
+                            # Then forward/print as best-effort. This reduces the risk that logging slows the reader.
+                            is_json_candidate = line.startswith('{')
+                            if is_json_candidate:
+                                try:
+                                    data = json.loads(line)
+                                    if 'detection_method' in data:
+                                        add_detection_from_serial(data)
+                                    else:
+                                        if is_debug_mode():
+                                            print(f"JSON data without detection_method: {data}")
+                                except json.JSONDecodeError as je:
+                                    # Intended-to-be JSON but malformed (often due to dropped boundaries / partial lines)
+                                    log_malformed_serial_json(
+                                        raw_line=line,
+                                        source='sniffer',
+                                        port=flock_device_port,
+                                        exc=je
+                                    )
+
+                            # Forward rules:
+                            # - Debug ON : forward everything + print everything (current behavior)
+                            # - Debug OFF: always forward JSON lines; forward only useful non-JSON lines; emit heartbeat periodically
+                            if is_debug_mode():
+                                safe_socket_emit('serial_data', line, room='serial_terminal')
+                                print(f"Serial data sent to terminal: {line}")
+                            else:
+                                if is_json_candidate:
+                                    safe_socket_emit('serial_data', line, room='serial_terminal')
                                 else:
-                                    print(f"JSON data without detection_method: {data}")
-                            except json.JSONDecodeError:
-                                # Not JSON, just log it
-                                print(f"Flock device (non-JSON): {line}")
+                                    if should_forward_nonjson_line(line):
+                                        safe_socket_emit('serial_data', line, room='serial_terminal')
+
+                                # Quiet-mode heartbeat
+                                now_ts = time.time()
+                                hb_sec = settings.get('flock_heartbeat_sec', 10)
+                                if rate_limited(now_ts, emit_state, 'flock_hb', hb_sec):
+                                    hb_msg = "FLOCK heartbeat: connected ✅"
+                                    safe_socket_emit('serial_data', hb_msg, room='serial_terminal')
+                                    print(hb_msg)
                                 
                 except Exception as e:
                     print(f"Flock device read error: {e}")
@@ -347,6 +601,287 @@ def validate_gps_data(gps_data):
         return False, f"Poor GPS fix quality: {fix_quality}"
     
     return True, "Valid GPS data"
+
+
+def _build_event_snapshot(detection: dict, event_epoch: float) -> dict:
+    """Create a lightweight snapshot of a single detection event.
+
+    Snapshot objects are embedded into session/cumulative device records.
+    They intentionally include GPS association (if any) at that moment.
+    """
+    return {
+        'event_epoch': float(event_epoch),
+        'timestamp': detection.get('timestamp'),
+        'detection_time': detection.get('detection_time'),
+        'server_timestamp': detection.get('server_timestamp'),
+        'timestamp_source': detection.get('timestamp_source', 'unknown'),
+        'protocol': detection.get('protocol'),
+        'detection_method': detection.get('detection_method'),
+        'ssid': detection.get('ssid', ''),
+        'device_name': detection.get('device_name', ''),
+        'mac_address': detection.get('mac_address'),
+        'manufacturer': detection.get('manufacturer', 'Unknown'),
+        'alias': detection.get('alias', ''),
+        'rssi': detection.get('rssi'),
+        'signal_strength': detection.get('signal_strength'),
+        'channel': detection.get('channel'),
+        'frequency': detection.get('frequency'),
+        'gps': detection.get('gps')  # keep full gps dict
+    }
+
+
+def _has_gps(snap: dict) -> bool:
+    gps = (snap or {}).get('gps') or {}
+    return bool(gps.get('latitude') and gps.get('longitude'))
+
+
+def _rssi_value(snap: dict):
+    try:
+        v = (snap or {}).get('rssi')
+        return None if v is None else float(v)
+    except Exception:
+        return None
+
+
+def _choose_better_rssi_snap(candidate: dict, current: dict, prefer_gps: bool = False) -> dict:
+    """Return the better snapshot for strongest/weakest tie-breaking.
+
+    Rules:
+      - Prefer snapshots with GPS if prefer_gps=True
+      - If both have GPS, prefer smaller gps.time_diff
+      - Otherwise keep the earlier snapshot to stay stable
+    """
+    if not candidate:
+        return current
+    if not current:
+        return candidate
+
+    if prefer_gps:
+        cand_has = _has_gps(candidate)
+        curr_has = _has_gps(current)
+        if cand_has and not curr_has:
+            return candidate
+        if curr_has and not cand_has:
+            return current
+
+        if cand_has and curr_has:
+            ctd = (candidate.get('gps') or {}).get('time_diff')
+            ltd = (current.get('gps') or {}).get('time_diff')
+            try:
+                if ctd is not None and ltd is not None and float(ctd) < float(ltd):
+                    return candidate
+            except Exception:
+                pass
+
+    # default: keep earlier for stability
+    try:
+        return candidate if float(candidate.get('event_epoch', 0)) < float(current.get('event_epoch', 0)) else current
+    except Exception:
+        return current
+
+
+def _ensure_snapshot_fields(record: dict, event_epoch: float = None):
+    """Best-effort migration for existing records loaded from pickle."""
+    if record is None:
+        return
+    record.setdefault('session_first', None)
+    record.setdefault('session_last', None)
+    record.setdefault('session_strongest_with_gps', None)
+    record.setdefault('session_last_with_gps', None)
+
+    record.setdefault('cumulative_first', None)
+    record.setdefault('cumulative_last', None)
+    record.setdefault('cumulative_strongest', None)
+    record.setdefault('cumulative_weakest', None)
+    record.setdefault('cumulative_strongest_with_gps', None)
+    record.setdefault('cumulative_last_with_gps', None)
+
+
+def _select_map_gps(session_rec: dict, cumulative_rec: dict):
+    """Select map GPS according to the user-specified precedence.
+
+    Precedence:
+      1) strongest snapshot with GPS (cumulative)
+      2) strongest snapshot with GPS (session)
+      3) last snapshot with GPS (session preferred, then cumulative)
+      4) None
+    """
+    cand = None
+    source = None
+
+    if cumulative_rec and _has_gps(cumulative_rec.get('cumulative_strongest_with_gps')):
+        cand = cumulative_rec.get('cumulative_strongest_with_gps')
+        source = 'cumulative_strongest_with_gps'
+    elif session_rec and _has_gps(session_rec.get('session_strongest_with_gps')):
+        cand = session_rec.get('session_strongest_with_gps')
+        source = 'session_strongest_with_gps'
+    else:
+        # last-with-gps
+        if session_rec and _has_gps(session_rec.get('session_last_with_gps')):
+            cand = session_rec.get('session_last_with_gps')
+            source = 'session_last_with_gps'
+        elif cumulative_rec and _has_gps(cumulative_rec.get('cumulative_last_with_gps')):
+            cand = cumulative_rec.get('cumulative_last_with_gps')
+            source = 'cumulative_last_with_gps'
+
+    if not cand:
+        return None
+
+    gps = cand.get('gps') or {}
+    return {
+        'latitude': gps.get('latitude'),
+        'longitude': gps.get('longitude'),
+        'altitude': gps.get('altitude'),
+        'timestamp': gps.get('timestamp'),
+        'satellites': gps.get('satellites'),
+        'fix_quality': gps.get('fix_quality'),
+        'time_diff': gps.get('time_diff'),
+        'match_quality': gps.get('match_quality'),
+        'source': source,
+        'rssi': cand.get('rssi'),
+        'server_timestamp': cand.get('server_timestamp')
+    }
+
+
+def _sync_rollup_fields(dst: dict, src: dict):
+    """Sync high-level rollup fields from src -> dst without clobbering snapshots."""
+    if not dst or not src:
+        return
+    # Explicit allowlist of top-level fields the UI already relies on
+    keys = [
+        'id', 'mac_address', 'protocol', 'detection_method', 'alert_level', 'device_category',
+        'ssid', 'device_name', 'manufacturer', 'alias',
+        'rssi', 'last_rssi', 'signal_strength',
+        'channel', 'last_channel', 'frequency', 'last_frequency',
+        'detection_count', 'first_seen', 'last_seen',
+        'timestamp', 'detection_time', 'server_timestamp', 'timestamp_source',
+        'gps',
+        # Any other fields present in detections should remain as-is in dst unless explicitly set elsewhere.
+    ]
+    for k in keys:
+        if k in src:
+            dst[k] = src.get(k)
+
+
+def _collect_snapshot_rows(export_kind: str):
+    """Return a list of export rows with snapshot labels.
+
+    Option B (requested):
+      - Session export: session FIRST/LAST + cumulative STRONGEST/WEAKEST
+      - Cumulative export: cumulative FIRST/LAST/STRONGEST/WEAKEST
+    """
+    rows = []
+
+    # Index cumulative detections by MAC for quick lookup
+    cum_by_mac = {d.get('mac_address'): d for d in cumulative_detections if d.get('mac_address')}
+
+    if export_kind == 'cumulative':
+        records = [(None, c) for c in cumulative_detections]
+    else:
+        records = [(s, cum_by_mac.get(s.get('mac_address'))) for s in detections]
+
+    for session_rec, cum_rec in records:
+        mac = (session_rec or cum_rec or {}).get('mac_address')
+        if not mac:
+            continue
+
+        # Determine fallback GPS candidate for this MAC
+        fallback_map_gps = _select_map_gps(session_rec, cum_rec)
+
+        # Collect desired snapshots
+        snaps = []
+        if export_kind == 'cumulative':
+            if cum_rec:
+                snaps.extend([
+                    (SNAPSHOT_LABEL_FIRST, 'cumulative_first', cum_rec.get('cumulative_first')),
+                    (SNAPSHOT_LABEL_LAST, 'cumulative_last', cum_rec.get('cumulative_last')),
+                    (SNAPSHOT_LABEL_STRONGEST, 'cumulative_strongest', cum_rec.get('cumulative_strongest')),
+                    (SNAPSHOT_LABEL_WEAKEST, 'cumulative_weakest', cum_rec.get('cumulative_weakest')),
+                ])
+        else:
+            if session_rec:
+                snaps.extend([
+                    (SNAPSHOT_LABEL_FIRST, 'session_first', session_rec.get('session_first')),
+                    (SNAPSHOT_LABEL_LAST, 'session_last', session_rec.get('session_last')),
+                ])
+            if cum_rec:
+                snaps.extend([
+                    (SNAPSHOT_LABEL_STRONGEST, 'cumulative_strongest', cum_rec.get('cumulative_strongest')),
+                    (SNAPSHOT_LABEL_WEAKEST, 'cumulative_weakest', cum_rec.get('cumulative_weakest')),
+                ])
+
+        # De-duplicate snapshots by event_epoch and attach multiple labels
+        by_key = {}
+        for label, src_key, snap in snaps:
+            if not snap:
+                continue
+            key = snap.get('event_epoch') or snap.get('server_timestamp') or f"{mac}:{src_key}:{label}"
+            entry = by_key.get(key)
+            if not entry:
+                entry = {
+                    'snapshot': snap,
+                    'labels': [],
+                    'sources': []
+                }
+                by_key[key] = entry
+            if label not in entry['labels']:
+                entry['labels'].append(label)
+            if src_key not in entry['sources']:
+                entry['sources'].append(src_key)
+
+        for entry in by_key.values():
+            snap = entry['snapshot']
+            gps_direct = snap.get('gps') or {}
+            has_direct = bool(gps_direct.get('latitude') and gps_direct.get('longitude'))
+
+            # Export placement GPS (fallback when direct is missing)
+            export_lat = gps_direct.get('latitude') if has_direct else (fallback_map_gps or {}).get('latitude')
+            export_lon = gps_direct.get('longitude') if has_direct else (fallback_map_gps or {}).get('longitude')
+            export_alt = gps_direct.get('altitude') if has_direct else (fallback_map_gps or {}).get('altitude')
+            export_gps_source = 'direct' if has_direct else ((fallback_map_gps or {}).get('source') or 'none')
+
+            alias = snap.get('alias')
+            if alias is None or alias == '':
+                alias = (session_rec or cum_rec or {}).get('alias', '')
+
+            manufacturer = snap.get('manufacturer')
+            if not manufacturer or manufacturer == 'Unknown':
+                manufacturer = (session_rec or cum_rec or {}).get('manufacturer', manufacturer)
+
+            row = {
+                'snapshot_labels': ';'.join(entry['labels']),
+                'snapshot_sources': ';'.join(entry['sources']),
+                'timestamp': snap.get('timestamp'),
+                'detection_time': snap.get('detection_time'),
+                'server_timestamp': snap.get('server_timestamp'),
+                'protocol': snap.get('protocol'),
+                'detection_method': snap.get('detection_method'),
+                'ssid': snap.get('ssid', ''),
+                'device_name': snap.get('device_name', ''),
+                'mac_address': snap.get('mac_address'),
+                'manufacturer': manufacturer,
+                'alias': alias,
+                'rssi': snap.get('rssi'),
+                'signal_strength': snap.get('signal_strength'),
+                'channel': snap.get('channel'),
+                'detection_count': (session_rec or cum_rec or {}).get('detection_count', 1),
+                'latitude': gps_direct.get('latitude'),
+                'longitude': gps_direct.get('longitude'),
+                'altitude': gps_direct.get('altitude'),
+                'gps_timestamp': gps_direct.get('timestamp'),
+                'satellites': gps_direct.get('satellites'),
+                'fix_quality': gps_direct.get('fix_quality'),
+                'gps_time_diff': gps_direct.get('time_diff'),
+                'gps_match_quality': gps_direct.get('match_quality'),
+                'timestamp_source': snap.get('timestamp_source', 'unknown'),
+                'export_latitude': export_lat,
+                'export_longitude': export_lon,
+                'export_altitude': export_alt,
+                'export_gps_source': export_gps_source,
+            }
+            rows.append(row)
+
+    return rows
 
 def add_detection_from_serial(data):
     """Add detection from serial data - counts detections per MAC address"""
@@ -426,6 +961,9 @@ def add_detection_from_serial(data):
     # Add manufacturer information
     if 'mac_address' in data:
         data['manufacturer'] = lookup_manufacturer(data['mac_address'])
+
+    # Keep an internal event epoch for ordering (not user-visible)
+    data['_event_epoch'] = float(system_time)
     
     # Check if we already have a detection for this MAC address
     mac_address = data.get('mac_address')
@@ -438,6 +976,27 @@ def add_detection_from_serial(data):
                 break
     
     if existing_detection:
+        _ensure_snapshot_fields(existing_detection)
+
+        # Carry over alias so snapshots/export reflect the user-provided alias
+        data['alias'] = existing_detection.get('alias', '')
+
+        event_snap = _build_event_snapshot(data, system_time)
+
+        # Session snapshots
+        if not existing_detection.get('session_first'):
+            existing_detection['session_first'] = event_snap
+        existing_detection['session_last'] = event_snap
+
+        if _has_gps(event_snap):
+            existing_detection['session_last_with_gps'] = event_snap
+            # strongest-with-gps (session)
+            curr = existing_detection.get('session_strongest_with_gps')
+            cv = _rssi_value(curr)
+            nv = _rssi_value(event_snap)
+            if nv is not None and (curr is None or cv is None or nv > cv or (nv == cv and _choose_better_rssi_snap(event_snap, curr, prefer_gps=True) == event_snap)):
+                existing_detection['session_strongest_with_gps'] = event_snap
+
         # Update existing detection with new data and increment count
         existing_detection['detection_count'] = existing_detection.get('detection_count', 1) + 1
         existing_detection['last_seen'] = datetime.now().isoformat()
@@ -456,10 +1015,51 @@ def add_detection_from_serial(data):
             existing_detection['gps'] = data['gps']
         
         # Update cumulative detections
-        for cum_detection in cumulative_detections:
-            if cum_detection.get('mac_address') == mac_address:
-                cum_detection.update(existing_detection)
+        cum_detection = None
+        for cd in cumulative_detections:
+            if cd.get('mac_address') == mac_address:
+                cum_detection = cd
                 break
+
+        if cum_detection:
+            _ensure_snapshot_fields(cum_detection)
+
+            # Cumulative snapshots: first/last based on event epoch; strongest/weakest based on RSSI
+            if not cum_detection.get('cumulative_first') or float(event_snap.get('event_epoch', system_time)) < float((cum_detection.get('cumulative_first') or {}).get('event_epoch', float('inf'))):
+                cum_detection['cumulative_first'] = event_snap
+
+            if not cum_detection.get('cumulative_last') or float(event_snap.get('event_epoch', 0)) > float((cum_detection.get('cumulative_last') or {}).get('event_epoch', 0)):
+                cum_detection['cumulative_last'] = event_snap
+
+            nv = _rssi_value(event_snap)
+            if nv is not None:
+                # strongest
+                curr_s = cum_detection.get('cumulative_strongest')
+                cv = _rssi_value(curr_s)
+                if curr_s is None or cv is None or nv > cv or (nv == cv and _choose_better_rssi_snap(event_snap, curr_s, prefer_gps=False) == event_snap):
+                    cum_detection['cumulative_strongest'] = event_snap
+
+                # weakest
+                curr_w = cum_detection.get('cumulative_weakest')
+                wv = _rssi_value(curr_w)
+                if curr_w is None or wv is None or nv < wv or (nv == wv and _choose_better_rssi_snap(event_snap, curr_w, prefer_gps=False) == event_snap):
+                    cum_detection['cumulative_weakest'] = event_snap
+
+                # strongest-with-gps (cumulative)
+                if _has_gps(event_snap):
+                    curr_g = cum_detection.get('cumulative_strongest_with_gps')
+                    gv = _rssi_value(curr_g)
+                    if curr_g is None or gv is None or nv > gv or (nv == gv and _choose_better_rssi_snap(event_snap, curr_g, prefer_gps=True) == event_snap):
+                        cum_detection['cumulative_strongest_with_gps'] = event_snap
+                    cum_detection['cumulative_last_with_gps'] = event_snap
+
+            # Keep existing cumulative rollup fields in sync (for UI) without clobbering snapshots
+            _sync_rollup_fields(cum_detection, existing_detection)
+
+            # Map marker selection
+            existing_detection['map_gps'] = _select_map_gps(existing_detection, cum_detection)
+            cum_detection['map_gps'] = existing_detection['map_gps']
+
         save_cumulative_detections()
         
         # Emit updated detection
@@ -473,11 +1073,36 @@ def add_detection_from_serial(data):
         data['detection_count'] = 1
         data['first_seen'] = datetime.now().isoformat()
         data['last_seen'] = datetime.now().isoformat()
+
+        # Initialize session snapshots
+        _ensure_snapshot_fields(data)
+        event_snap = _build_event_snapshot(data, system_time)
+        data['session_first'] = event_snap
+        data['session_last'] = event_snap
+        if _has_gps(event_snap):
+            data['session_last_with_gps'] = event_snap
+            data['session_strongest_with_gps'] = event_snap
         
         detections.append(data)
-        
-        # Add to cumulative detections
-        cumulative_detections.append(data.copy())
+
+        # Add to cumulative detections (initialize cumulative snapshots)
+        cum = data.copy()
+        _ensure_snapshot_fields(cum)
+        cum['cumulative_first'] = event_snap
+        cum['cumulative_last'] = event_snap
+        rv = _rssi_value(event_snap)
+        if rv is not None:
+            cum['cumulative_strongest'] = event_snap
+            cum['cumulative_weakest'] = event_snap
+        if _has_gps(event_snap):
+            cum['cumulative_strongest_with_gps'] = event_snap
+            cum['cumulative_last_with_gps'] = event_snap
+
+        # Map marker selection
+        data['map_gps'] = _select_map_gps(data, cum)
+        cum['map_gps'] = data['map_gps']
+
+        cumulative_detections.append(cum)
         save_cumulative_detections()
         
         # Emit to connected clients
@@ -812,51 +1437,29 @@ def export_csv():
     
     if not data_to_export:
         return jsonify({'status': 'error', 'message': 'No detections to export'}), 400
-    
+
     filename = f"{filename_prefix}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv"
     filepath = os.path.join('exports', filename)
     
     os.makedirs('exports', exist_ok=True)
     
+    rows = _collect_snapshot_rows(export_type)
+    if not rows:
+        return jsonify({'status': 'error', 'message': 'No snapshot rows available to export'}), 400
+
     with open(filepath, 'w', newline='', encoding='utf-8') as csvfile:
         fieldnames = [
+            'snapshot_labels', 'snapshot_sources',
             'timestamp', 'detection_time', 'server_timestamp', 'protocol', 'detection_method',
-            'ssid', 'device_name', 'mac_address', 'manufacturer', 'alias', 'rssi', 'last_rssi', 
-            'signal_strength', 'channel', 'last_channel', 'detection_count',
-            'latitude', 'longitude', 'altitude', 'gps_timestamp', 'satellites', 'fix_quality', 'gps_time_diff', 'gps_match_quality', 'timestamp_source'
+            'ssid', 'device_name', 'mac_address', 'manufacturer', 'alias',
+            'rssi', 'signal_strength', 'channel', 'detection_count',
+            'latitude', 'longitude', 'altitude', 'gps_timestamp', 'satellites', 'fix_quality', 'gps_time_diff', 'gps_match_quality', 'timestamp_source',
+            'export_latitude', 'export_longitude', 'export_altitude', 'export_gps_source'
         ]
         writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
         writer.writeheader()
-        
-        for detection in data_to_export:
-            gps_data = detection.get('gps', {})
-            row = {
-                'timestamp': detection.get('timestamp'),
-                'detection_time': detection.get('detection_time'),
-                'server_timestamp': detection.get('server_timestamp'),
-                'protocol': detection.get('protocol'),
-                'detection_method': detection.get('detection_method'),
-                'ssid': detection.get('ssid', ''),
-                'device_name': detection.get('device_name', ''),
-                'mac_address': detection.get('mac_address'),
-                'manufacturer': detection.get('manufacturer', 'Unknown'),
-                'alias': detection.get('alias', ''),
-                'rssi': detection.get('rssi'),
-                'last_rssi': detection.get('last_rssi'),
-                'signal_strength': detection.get('signal_strength'),
-                'channel': detection.get('channel'),
-                'last_channel': detection.get('last_channel'),
-                'detection_count': detection.get('detection_count', 1),
-                'latitude': gps_data.get('latitude'),
-                'longitude': gps_data.get('longitude'),
-                'altitude': gps_data.get('altitude'),
-                'gps_timestamp': gps_data.get('timestamp'),
-                'satellites': gps_data.get('satellites'),
-                'fix_quality': gps_data.get('fix_quality'),
-                'gps_time_diff': gps_data.get('time_diff'),
-                'gps_match_quality': gps_data.get('match_quality'),
-                'timestamp_source': detection.get('timestamp_source', 'unknown')
-            }
+
+        for row in rows:
             writer.writerow(row)
     
     return send_file(filepath, as_attachment=True, download_name=filename)
@@ -883,74 +1486,76 @@ def export_kml():
     
     os.makedirs('exports', exist_ok=True)
     
+    rows = _collect_snapshot_rows(export_type)
+    # Only rows that have an export coordinate can be placed
+    rows_with_coords = [r for r in rows if r.get('export_latitude') is not None and r.get('export_longitude') is not None]
+
     kml_content = f"""<?xml version="1.0" encoding="UTF-8"?>
 <kml xmlns="http://www.opengis.net/kml/2.2">
 <Document>
     <name>{document_name}</name>
-    <description>Surveillance device detections with GPS coordinates ({len(data_to_export)} detections)</description>
+    <description>Flock You detections (snapshot export). Placemarks: {len(rows_with_coords)}.</description>
 """
-    
-    for i, detection in enumerate(data_to_export):
-        gps = detection.get('gps', {})
-        if gps.get('latitude') and gps.get('longitude'):
-            # Use alias if available, otherwise use detection number
-            placemark_name = detection.get('alias') or f"Detection {i+1}"
-            
-            # GPS accuracy indicator
-            gps_accuracy = ""
-            if gps.get('time_diff') is not None:
-                time_diff = gps.get('time_diff')
-                if time_diff < 5:
-                    gps_accuracy = f" (✓ Precise: {time_diff:.1f}s)"
-                elif time_diff < 15:
-                    gps_accuracy = f" (~ Good: {time_diff:.1f}s)"
+
+    for i, row in enumerate(rows_with_coords):
+        lat = row.get('export_latitude')
+        lon = row.get('export_longitude')
+        alt = row.get('export_altitude') or 0
+        labels = row.get('snapshot_labels') or ''
+        srcs = row.get('snapshot_sources') or ''
+        name_base = row.get('alias') or row.get('mac_address') or f"Row {i+1}"
+
+        gps_accuracy = ""
+        try:
+            td = row.get('gps_time_diff')
+            if td is not None:
+                tdf = float(td)
+                if tdf < 5:
+                    gps_accuracy = f" (✓ Precise: {tdf:.1f}s)"
+                elif tdf < 15:
+                    gps_accuracy = f" (~ Good: {tdf:.1f}s)"
                 else:
-                    gps_accuracy = f" (⚠ Approximate: {time_diff:.1f}s)"
-            else:
-                gps_accuracy = " (? Unknown accuracy)"
-            
-            # Build device info
-            device_info = ""
-            if detection.get('ssid'):
-                device_info += f"<b>SSID:</b> {detection.get('ssid')}<br/>"
-            if detection.get('device_name'):
-                device_info += f"<b>Device Name:</b> {detection.get('device_name')}<br/>"
-            
-            # RSSI info
-            rssi_info = detection.get('last_rssi') or detection.get('rssi', 'N/A')
-            
-            # Channel info
-            channel_info = detection.get('last_channel') or detection.get('channel', 'N/A')
-            
-            kml_content += f"""
+                    gps_accuracy = f" (⚠ Approximate: {tdf:.1f}s)"
+        except Exception:
+            pass
+
+        device_info = ""
+        if row.get('ssid'):
+            device_info += f"<b>SSID:</b> {row.get('ssid')}<br/>"
+        if row.get('device_name'):
+            device_info += f"<b>Device Name:</b> {row.get('device_name')}<br/>"
+
+        kml_content += f"""
     <Placemark>
-        <name>{placemark_name}</name>
+        <name>{name_base} [{labels}]{gps_accuracy}</name>
         <description>
             <![CDATA[
-            <b>Protocol:</b> {detection.get('protocol')}<br/>
-            <b>Detection Method:</b> {detection.get('detection_method')}<br/>
+            <b>Snapshot Labels:</b> {labels}<br/>
+            <b>Snapshot Sources:</b> {srcs}<br/>
+            <b>Protocol:</b> {row.get('protocol','')}<br/>
+            <b>Method:</b> {row.get('detection_method','')}<br/>
             {device_info}
-            <b>MAC Address:</b> {detection.get('mac_address')}<br/>
-            <b>Manufacturer:</b> {detection.get('manufacturer', 'Unknown')}<br/>
-            <b>Alias:</b> {detection.get('alias', 'None')}<br/>
-            <b>RSSI:</b> {rssi_info} dBm<br/>
-            <b>Signal Strength:</b> {detection.get('signal_strength', 'N/A')}<br/>
-            <b>Channel:</b> {channel_info}<br/>
-            <b>Detection Count:</b> {detection.get('detection_count', 1)}<br/>
-            <b>Detection Time:</b> {detection.get('detection_time', 'N/A')}<br/>
-            <b>Server Timestamp:</b> {detection.get('server_timestamp', 'N/A')}<br/>
+            <b>MAC Address:</b> {row.get('mac_address','')}<br/>
+            <b>Manufacturer:</b> {row.get('manufacturer','Unknown')}<br/>
+            <b>RSSI:</b> {row.get('rssi','N/A')} dBm<br/>
+            <b>Signal Strength:</b> {row.get('signal_strength','N/A')}<br/>
+            <b>Channel:</b> {row.get('channel','N/A')}<br/>
+            <b>Detection Count:</b> {row.get('detection_count',1)}<br/>
+            <b>Detection Time:</b> {row.get('detection_time','N/A')}<br/>
+            <b>Server Timestamp:</b> {row.get('server_timestamp','N/A')}<br/>
             <hr/>
-            <b>GPS Coordinates:</b> {gps.get('latitude'):.6f}, {gps.get('longitude'):.6f}{gps_accuracy}<br/>
-            <b>GPS Altitude:</b> {gps.get('altitude', 'N/A')} m<br/>
-            <b>GPS Satellites:</b> {gps.get('satellites', 'N/A')}<br/>
-            <b>GPS Fix Quality:</b> {gps.get('fix_quality', 'N/A')}<br/>
-            <b>GPS Match Quality:</b> {gps.get('match_quality', 'N/A')}<br/>
-            <b>GPS Timestamp:</b> {gps.get('timestamp', 'N/A')}<br/>
-            <b>Timestamp Source:</b> {detection.get('timestamp_source', 'Unknown').upper()}
+            <b>Direct GPS:</b> {row.get('latitude','')} , {row.get('longitude','')}<br/>
+            <b>Export Placement GPS:</b> {lat:.6f}, {lon:.6f}{gps_accuracy}<br/>
+            <b>Export GPS Source:</b> {row.get('export_gps_source','none')}<br/>
+            <b>GPS Timestamp:</b> {row.get('gps_timestamp','N/A')}<br/>
+            <b>Satellites:</b> {row.get('satellites','N/A')}<br/>
+            <b>Fix Quality:</b> {row.get('fix_quality','N/A')}<br/>
+            <b>Match Quality:</b> {row.get('gps_match_quality','N/A')}<br/>
+            <b>Timestamp Source:</b> {str(row.get('timestamp_source','unknown')).upper()}
             ]]>
         </description>
         <Point>
-            <coordinates>{gps.get('longitude')},{gps.get('latitude')},{gps.get('altitude', 0)}</coordinates>
+            <coordinates>{lon},{lat},{alt}</coordinates>
         </Point>
     </Placemark>
 """
@@ -1033,15 +1638,56 @@ def update_detection_alias():
 @app.route('/api/settings', methods=['GET'])
 def get_settings():
     """Get current settings"""
-    return jsonify(settings)
+    # Return stored settings plus effective mode (env override may apply)
+    resp = dict(settings)
+    resp['effective_debug_mode'] = is_debug_mode()
+    resp['debug_env_override'] = (get_debug_env_override() is not None)
+    return jsonify(resp)
 
 @app.route('/api/settings', methods=['POST'])
 def update_settings():
     """Update settings"""
     global settings
     data = request.json
-    settings.update(data)
+    if not isinstance(data, dict):
+        return jsonify({'status': 'error', 'message': 'Invalid settings payload'}), 400
+
+    # Track whether debug mode changed (stored value)
+    prev_debug = bool(settings.get('debug_mode', True))
+
+    # Apply updates (with light type sanitation for our new keys)
+    if 'debug_mode' in data:
+        settings['debug_mode'] = bool(data.get('debug_mode'))
+    if 'gps_heartbeat_sec' in data:
+        try:
+            settings['gps_heartbeat_sec'] = float(data.get('gps_heartbeat_sec'))
+        except Exception:
+            pass
+    if 'flock_heartbeat_sec' in data:
+        try:
+            settings['flock_heartbeat_sec'] = float(data.get('flock_heartbeat_sec'))
+        except Exception:
+            pass
+
+    # Preserve existing behavior for other keys
+    for k, v in data.items():
+        if k in ('debug_mode', 'gps_heartbeat_sec', 'flock_heartbeat_sec'):
+            continue
+        settings[k] = v
+
     save_settings()
+
+    # Announce updated effective mode (covers both stored change and env override situations)
+    eff_debug = is_debug_mode()
+    if bool(prev_debug) != bool(settings.get('debug_mode', True)):
+        announce_mode("settings updated")
+    else:
+        # If env override is active, UI toggle may not change effective mode, but still update badge
+        safe_socket_emit('mode_update', {
+            'debug_mode': eff_debug,
+            'debug_env_override': (get_debug_env_override() is not None)
+        })
+
     return jsonify({'status': 'success', 'settings': settings})
 
 @app.route('/api/stats', methods=['GET'])
@@ -1285,6 +1931,9 @@ if __name__ == '__main__':
     load_oui_database()
     load_cumulative_detections()
     load_settings()
+
+    # Announce current effective debug mode on startup
+    announce_mode("startup")
     
     # Start connection monitor thread
     monitor_thread = threading.Thread(target=connection_monitor, daemon=True)

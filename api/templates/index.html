@@ -324,6 +324,26 @@
             font-weight: 500;
         }
 
+        .mode-badge {
+            display: inline-flex;
+            align-items: center;
+            padding: 0.15rem 0.45rem;
+            border-radius: 999px;
+            font-size: 0.75rem;
+            font-weight: 700;
+            letter-spacing: 0.5px;
+            border: 1px solid rgba(236, 72, 153, 0.6);
+            background: rgba(236, 72, 153, 0.15);
+            color: #f9a8d4;
+            user-select: none;
+        }
+
+        .mode-badge.off {
+            border: 1px solid rgba(107, 114, 128, 0.8);
+            background: rgba(107, 114, 128, 0.2);
+            color: #e5e7eb;
+        }
+
         .clear-terminal-btn {
             background: linear-gradient(135deg, #dc2626 0%, #ef4444 100%);
             color: white;
@@ -1323,6 +1343,14 @@
                             <option value="device_name">BLE Device Name</option>
                         </select>
                     </div>
+
+                    <div class="control-group">
+                        <label>Debug:</label>
+                        <select id="debugModeSelect" title="Verbose serial/console output">
+                            <option value="true">On</option>
+                            <option value="false">Off</option>
+                        </select>
+                    </div>
                 </div>
             </div>
             
@@ -1399,6 +1427,7 @@
                             <option value="gps">GPS Only</option>
                         </select>
                     </div>
+                    <span id="debugModeBadge" class="mode-badge" title="Current terminal verbosity">DEBUG: ON</span>
                     <span class="serial-status">Status: <span id="serialConnectionStatus">Disconnected</span></span>
                     <button class="clear-terminal-btn" onclick="clearSerialTerminal()">Clear Terminal</button>
                 </div>
@@ -1547,6 +1576,12 @@
                 saveSettings();
             });
 
+            document.getElementById('debugModeSelect').addEventListener('change', function() {
+                saveSettings();
+                // UI feedback is immediate; server will also broadcast mode_update
+                updateDebugBadge(this.value === 'true', false);
+            });
+
             document.getElementById('connectFlockBtn').addEventListener('click', connectFlock);
             document.getElementById('disconnectFlockBtn').addEventListener('click', disconnectFlock);
             document.getElementById('connectGpsBtn').addEventListener('click', connectGps);
@@ -1600,6 +1635,23 @@
                         document.getElementById('filterSelect').value = settings.filter;
                         filterDetections(settings.filter);
                     }
+
+                    // Debug mode (effective value may be overridden by env var)
+                    const debugSelect = document.getElementById('debugModeSelect');
+                    const effDebug = (settings.effective_debug_mode !== undefined) ? settings.effective_debug_mode : settings.debug_mode;
+                    if (effDebug !== undefined) {
+                        debugSelect.value = effDebug ? 'true' : 'false';
+                        updateDebugBadge(!!effDebug, !!settings.debug_env_override);
+                    }
+
+                    // If env override is active, disable selector to avoid confusion
+                    if (settings.debug_env_override) {
+                        debugSelect.disabled = true;
+                        debugSelect.title = 'Debug mode is forced via FLOCKYOU_DEBUG environment variable';
+                    } else {
+                        debugSelect.disabled = false;
+                        debugSelect.title = 'Verbose serial/console output';
+                    }
                 })
                 .catch(error => {
                     console.error('Error loading settings:', error);
@@ -1610,7 +1662,8 @@
             const settings = {
                 gps_port: document.getElementById('gpsPortSelect').value,
                 flock_port: document.getElementById('flockDeviceSelect').value,
-                filter: document.getElementById('filterSelect').value
+                filter: document.getElementById('filterSelect').value,
+                debug_mode: document.getElementById('debugModeSelect').value === 'true'
             };
             
             fetch('/api/settings', {
@@ -1627,6 +1680,21 @@
             .catch(error => {
                 console.error('Error saving settings:', error);
             });
+        }
+
+        function updateDebugBadge(isDebug, isEnvOverride) {
+            const badge = document.getElementById('debugModeBadge');
+            if (!badge) return;
+            if (isDebug) {
+                badge.textContent = isEnvOverride ? 'DEBUG: ON (env)' : 'DEBUG: ON';
+                badge.classList.remove('off');
+            } else {
+                badge.textContent = isEnvOverride ? 'DEBUG: OFF (env)' : 'DEBUG: OFF';
+                badge.classList.add('off');
+            }
+            badge.title = isEnvOverride
+                ? 'Current terminal verbosity (forced by FLOCKYOU_DEBUG)'
+                : 'Current terminal verbosity';
         }
 
         function loadGpsPorts() {
@@ -2378,6 +2446,30 @@
             }
         });
 
+        // Live update debug badge when server announces changes
+        socket.on('mode_update', function(payload) {
+            try {
+                const eff = !!payload.debug_mode;
+                const env = !!payload.debug_env_override;
+                updateDebugBadge(eff, env);
+
+                // Keep selector in sync with effective mode
+                const debugSelect = document.getElementById('debugModeSelect');
+                if (debugSelect) {
+                    debugSelect.value = eff ? 'true' : 'false';
+                    if (env) {
+                        debugSelect.disabled = true;
+                        debugSelect.title = 'Debug mode is forced via FLOCKYOU_DEBUG environment variable';
+                    } else {
+                        debugSelect.disabled = false;
+                        debugSelect.title = 'Verbose serial/console output';
+                    }
+                }
+            } catch (e) {
+                console.error('mode_update handler error:', e);
+            }
+        });
+
 
 
         socket.on('flock_reconnected', function(data) {
@@ -2644,14 +2736,19 @@
             // Get filtered detection data based on current filter
             let detectionsToShow = [];
             
+            const hasMapGps = (d) => {
+                const g = d.map_gps || d.gps;
+                return g && g.latitude && g.longitude;
+            };
+
             if (mapFilter === 'session') {
-                detectionsToShow = detections.filter(d => d.gps && d.gps.latitude && d.gps.longitude);
+                detectionsToShow = detections.filter(hasMapGps);
             } else if (mapFilter === 'cumulative') {
-                detectionsToShow = cumulativeDetections.filter(d => d.gps && d.gps.latitude && d.gps.longitude);
+                detectionsToShow = cumulativeDetections.filter(hasMapGps);
             } else if (mapFilter === 'both') {
                 // Combine session and cumulative, avoiding duplicates by MAC address
-                const sessionGps = detections.filter(d => d.gps && d.gps.latitude && d.gps.longitude);
-                const cumulativeGps = cumulativeDetections.filter(d => d.gps && d.gps.latitude && d.gps.longitude);
+                const sessionGps = detections.filter(hasMapGps);
+                const cumulativeGps = cumulativeDetections.filter(hasMapGps);
                 
                 // Create a map of MAC addresses from session data
                 const sessionMacs = new Set(sessionGps.map(d => d.mac_address));
@@ -2668,8 +2765,9 @@
             }
             
             detectionsToShow.forEach((detection, index) => {
-                const lat = detection.gps.latitude;
-                const lng = detection.gps.longitude;
+                const mapGps = detection.map_gps || detection.gps;
+                const lat = mapGps.latitude;
+                const lng = mapGps.longitude;
                 
                 // Determine if this is from session or cumulative
                 const isSessionData = detections.some(d => d.mac_address === detection.mac_address);
@@ -2693,8 +2791,8 @@
                 
                 // GPS accuracy indicator
                 let gpsAccuracy = '';
-                if (detection.gps.time_diff !== undefined && detection.gps.time_diff !== null) {
-                    const timeDiff = detection.gps.time_diff;
+                if (mapGps.time_diff !== undefined && mapGps.time_diff !== null) {
+                    const timeDiff = mapGps.time_diff;
                     if (timeDiff < 5) {
                         gpsAccuracy = ` <span style="color: #22c55e;">✓ Precise (${timeDiff.toFixed(1)}s)</span>`;
                     } else if (timeDiff < 15) {
@@ -2716,7 +2814,8 @@
                     ${detection.manufacturer ? `<strong>Manufacturer:</strong> ${detection.manufacturer}<br>` : ''}
                     <strong>RSSI:</strong> ${detection.last_rssi || detection.rssi} dBm<br>
                     <strong>GPS:</strong> ${lat.toFixed(6)}, ${lng.toFixed(6)}${gpsAccuracy}<br>
-                    <strong>Satellites:</strong> ${detection.gps.satellites}<br>
+                    <strong>GPS Source:</strong> ${(mapGps.source || 'direct')}<br>
+                    <strong>Satellites:</strong> ${mapGps.satellites}<br>
                     <strong>Count:</strong> ${detection.detection_count || 1}<br>
                     <strong>Source:</strong> ${dataSource} Data
                 `;
